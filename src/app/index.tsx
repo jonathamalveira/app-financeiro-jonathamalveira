@@ -108,6 +108,118 @@ const dataTxt = (t) => {
   return pad(d) + '/' + pad(mes);
 };
 
+// ======================= BOLETOS: DATAS =======================
+const hojeISO = () => {
+  const d = new Date();
+  return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+};
+const diasAte = (iso) => {
+  const [a, m, d] = String(iso).split('-').map(Number);
+  const h = new Date();
+  const hoje = new Date(h.getFullYear(), h.getMonth(), h.getDate());
+  return Math.round((new Date(a, m - 1, d) - hoje) / 86400000);
+};
+const maskData = (t) => {
+  const n = String(t || '').replace(/\D/g, '').slice(0, 8);
+  if (n.length <= 2) return n;
+  if (n.length <= 4) return n.slice(0, 2) + '/' + n.slice(2);
+  return n.slice(0, 2) + '/' + n.slice(2, 4) + '/' + n.slice(4);
+};
+const parseDataBR = (t) => {
+  const m = String(t || '').match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
+  if (!m) return null;
+  const d = parseInt(m[1], 10);
+  const mes = parseInt(m[2], 10);
+  const a = parseInt(m[3], 10);
+  if (mes < 1 || mes > 12 || a < 2000 || a > 2100 || d < 1 || d > diasNoMes(a, mes)) return null;
+  return a + '-' + pad(mes) + '-' + pad(d);
+};
+const dataBR = (iso) => String(iso).slice(8, 10) + '/' + String(iso).slice(5, 7) + '/' + String(iso).slice(0, 4);
+const somarMesISO = (iso, n) => {
+  const [a, m, d] = String(iso).split('-').map(Number);
+  const total = a * 12 + (m - 1) + n;
+  const na = Math.floor(total / 12);
+  const nm = (total % 12) + 1;
+  return na + '-' + pad(nm) + '-' + pad(Math.min(d, diasNoMes(na, nm)));
+};
+const textoPrazoBoleto = (dias) =>
+  dias === 0 ? 'vence hoje' : dias === 1 ? 'vence amanhã' : dias > 1 ? 'vence em ' + dias + ' dias' : dias === -1 ? 'venceu ontem' : 'venceu há ' + -dias + ' dias';
+const DIAS_AVISO_BOLETO = 3;
+
+// ======================= NUVEM (Supabase, plano grátis) =======================
+// Preencha com os dados do SEU projeto em Supabase > Project Settings > API.
+// A chave "anon / publishable" é pública por design (a proteção dos dados é feita pelas regras RLS do banco).
+// Enquanto estiver vazio, o app funciona normalmente, só que sem conta e sem nuvem.
+const SUPA_URL = 'https://uvjffwgcmjalwmycjhsr.supabase.co';
+const SUPA_KEY = 'sb_publishable_p2MeFsPLcIahJELFh1r-Ng_CW2xe0Qo';
+const nuvemAtiva = !!(SUPA_URL && SUPA_KEY);
+
+const traduzErroNuvem = (j, status) => {
+  const m = String((j && (j.msg || j.error_description || j.message || j.error)) || '').toLowerCase();
+  const code = String((j && (j.error_code || j.code)) || '').toLowerCase();
+  if (code === 'invalid_credentials' || m.includes('invalid login')) return 'E-mail ou senha incorretos.';
+  if (code === 'user_already_exists' || m.includes('already registered')) return 'Este e-mail já tem conta. Use "Entrar".';
+  if (code === 'weak_password' || m.includes('password should')) return 'Senha fraca. Use pelo menos 6 caracteres.';
+  if (code === 'email_not_confirmed' || m.includes('not confirmed')) return 'Confirme seu e-mail pelo link que enviamos antes de entrar.';
+  if (code.includes('rate_limit') || status === 429) return 'Muitas tentativas. Aguarde alguns minutos e tente de novo.';
+  if (code === 'validation_failed' || m.includes('valid email') || m.includes('unable to validate email')) return 'E-mail inválido.';
+  return 'Não foi possível concluir (erro ' + (status || '?') + ').';
+};
+
+const chamarNuvem = async (caminho, opcoes = {}) => {
+  const { metodo = 'GET', token, corpo, extra } = opcoes;
+  const headers = { apikey: SUPA_KEY, 'Content-Type': 'application/json', ...(extra || {}) };
+  if (token) headers.Authorization = 'Bearer ' + token;
+  let r;
+  try {
+    r = await fetch(SUPA_URL + caminho, { method: metodo, headers, body: corpo ? JSON.stringify(corpo) : undefined });
+  } catch (e) {
+    const err = new Error('Sem conexão com a internet.');
+    err.offline = true;
+    throw err;
+  }
+  let j = null;
+  try {
+    const txt = await r.text();
+    j = txt ? JSON.parse(txt) : null;
+  } catch (e) {}
+  if (!r.ok) {
+    const err = new Error(traduzErroNuvem(j, r.status));
+    err.status = r.status;
+    throw err;
+  }
+  return j;
+};
+
+const nuvemAuth = (rota, corpo) => chamarNuvem('/auth/v1/' + rota, { metodo: 'POST', corpo });
+const sessaoDe = (j) => ({
+  access_token: j.access_token,
+  refresh_token: j.refresh_token,
+  expires_at: j.expires_at || Math.floor(Date.now() / 1000) + (j.expires_in || 3600),
+  user: { id: j.user && j.user.id, email: j.user && j.user.email },
+});
+const nuvemBuscar = async (s) => {
+  const rows = await chamarNuvem('/rest/v1/dados?select=conteudo,atualizado_em&limit=1', { token: s.access_token });
+  return Array.isArray(rows) && rows.length ? rows[0] : null;
+};
+const nuvemEnviar = (s, conteudo, ts) =>
+  chamarNuvem('/rest/v1/dados?on_conflict=user_id', {
+    metodo: 'POST',
+    token: s.access_token,
+    corpo: { user_id: s.user.id, conteudo, atualizado_em: ts },
+    extra: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+  });
+const nuvemExcluir = (s) => chamarNuvem('/rest/v1/dados?user_id=eq.' + s.user.id, { metodo: 'DELETE', token: s.access_token });
+
+// Decide o que fazer ao sincronizar (função pura, fácil de testar)
+const mesmoInstante = (a, b) => new Date(a).getTime() === new Date(b).getTime();
+const decidirSync = ({ remoto, tsLocal, sujo, temLocal }) => {
+  if (!remoto) return temLocal ? 'enviar' : 'nada';
+  if (!tsLocal) return temLocal ? 'conflito' : 'baixar';
+  if (!mesmoInstante(remoto.atualizado_em, tsLocal)) return sujo ? 'conflito' : 'baixar';
+  return sujo ? 'enviar' : 'nada';
+};
+
 // ======================= UTILITÁRIOS =======================
 // Formata em padrão brasileiro: R$ 1.234,56
 const moeda = (n) => {
@@ -1112,6 +1224,32 @@ export default function App() {
   const [modalFerramentasVisible, setModalFerramentasVisible] = useState(false);
   const [modalImportarVisible, setModalImportarVisible] = useState(false);
   const [textoImportar, setTextoImportar] = useState('');
+  const [boletos, setBoletos] = useState([]);
+  const [modalBoletosVisible, setModalBoletosVisible] = useState(false);
+  const [bolDesc, setBolDesc] = useState('');
+  const [bolValor, setBolValor] = useState('');
+  const [bolData, setBolData] = useState('');
+  const [bolRepete, setBolRepete] = useState(false);
+  const [bolLancar, setBolLancar] = useState(true);
+  const [bolCat, setBolCat] = useState('contas');
+  const [permNotif, setPermNotif] = useState('desconhecida');
+  const [sessao, setSessao] = useState(null);
+  const [modalContaVisible, setModalContaVisible] = useState(false);
+  const [contaModo, setContaModo] = useState('entrar');
+  const [contaEmail, setContaEmail] = useState('');
+  const [contaSenha, setContaSenha] = useState('');
+  const [contaCarregando, setContaCarregando] = useState(false);
+  const [syncStatus, setSyncStatus] = useState('off');
+  const [ultimaSync, setUltimaSync] = useState('');
+  const [conflito, setConflito] = useState(null);
+  const [tickSync, setTickSync] = useState(0);
+  const sincRef = useRef(null);
+  const sincRodandoRef = useRef(false);
+  const ultimoJsonRef = useRef(undefined);
+  const baselineRef = useRef(false);
+  const [mostrarLembreteBackup, setMostrarLembreteBackup] = useState(false);
+  const [diasSemBackup, setDiasSemBackup] = useState(0);
+  const [jaFezBackup, setJaFezBackup] = useState(false);
   const [modalCalcVisible, setModalCalcVisible] = useState(false);
   const [calcAba, setCalcAba] = useState('13');
   const [calcSalario, setCalcSalario] = useState('');
@@ -1172,6 +1310,7 @@ export default function App() {
     metaMeses: mesesMeta,
     orcamentos,
     metasEco,
+    boletos,
     tema,
   });
 
@@ -1184,6 +1323,7 @@ export default function App() {
     setMesesMeta(d.metaMeses || '12');
     setOrcamentos(d.orcamentos || {});
     setMetasEco(Array.isArray(d.metasEco) ? d.metasEco : []);
+    setBoletos(Array.isArray(d.boletos) ? d.boletos : []);
     if (d.tema === 'claro' || d.tema === 'escuro') setTema(d.tema);
   };
 
@@ -1224,7 +1364,52 @@ export default function App() {
   useEffect(() => {
     if (!carregado) return;
     AsyncStorage.setItem('@dados_v2', JSON.stringify(montarDados())).catch((e) => console.log('Erro ao salvar', e));
-  }, [transacoes, listaRendasExtras, renda, nomeMeta, valorMeta, mesesMeta, orcamentos, metasEco, tema, carregado]);
+  }, [transacoes, listaRendasExtras, renda, nomeMeta, valorMeta, mesesMeta, orcamentos, metasEco, boletos, tema, carregado]);
+
+  // ---------- LEMBRETE DE BACKUP (a cada 30 dias) ----------
+  const temDados = transacoes.length > 0;
+  useEffect(() => {
+    if (!carregado) return;
+    (async () => {
+      try {
+        const agoraMs = Date.now();
+        let primeiro = await AsyncStorage.getItem('@primeiro_uso');
+        if (!primeiro) {
+          primeiro = String(agoraMs);
+          await AsyncStorage.setItem('@primeiro_uso', primeiro);
+        }
+        const ultimo = await AsyncStorage.getItem('@ultimo_backup');
+        const adiado = await AsyncStorage.getItem('@lembrete_adiado');
+        const dias = Math.floor((agoraMs - Number(ultimo || primeiro)) / 86400000);
+        setJaFezBackup(!!ultimo);
+        setDiasSemBackup(dias);
+        setMostrarLembreteBackup(temDados && dias >= 30 && agoraMs > Number(adiado || 0));
+      } catch (e) {
+        console.log('Erro no lembrete de backup', e);
+      }
+    })();
+  }, [carregado, temDados]);
+
+  const marcarBackupFeito = async () => {
+    try {
+      await AsyncStorage.setItem('@ultimo_backup', String(Date.now()));
+      await AsyncStorage.removeItem('@lembrete_adiado');
+    } catch (e) {
+      console.log('Erro ao registrar backup', e);
+    }
+    setJaFezBackup(true);
+    setDiasSemBackup(0);
+    setMostrarLembreteBackup(false);
+  };
+
+  const adiarLembreteBackup = async () => {
+    try {
+      await AsyncStorage.setItem('@lembrete_adiado', String(Date.now() + 7 * 86400000));
+    } catch (e) {
+      console.log('Erro ao adiar lembrete', e);
+    }
+    setMostrarLembreteBackup(false);
+  };
 
   const formatarNumeroInput = (texto) => {
     const t = String(texto || '').trim();
@@ -1665,6 +1850,7 @@ export default function App() {
     const json = JSON.stringify(montarDados(), null, 2);
     const nome = 'backup-planilha-gastos-' + agora.toISOString().slice(0, 10) + '.json';
     await enviarArquivo(nome, json, 'application/json');
+    marcarBackupFeito();
     if (Platform.OS === 'web') aviso('Backup gerado', 'O arquivo foi baixado. Guarde-o em um lugar seguro.');
   };
 
@@ -1690,6 +1876,64 @@ export default function App() {
       }
     );
   };
+
+  // ---------- PWA: atalho com atualização automática (somente web) ----------
+  useEffect(() => {
+    if (Platform.OS !== 'web' || typeof document === 'undefined') return undefined;
+    try {
+      const addLink = (rel, href, extra) => {
+        if (document.querySelector('link[rel="' + rel + '"]')) return;
+        const l = document.createElement('link');
+        l.rel = rel;
+        l.href = href;
+        if (extra) Object.keys(extra).forEach((k) => l.setAttribute(k, extra[k]));
+        document.head.appendChild(l);
+      };
+      const addMeta = (name, content) => {
+        if (document.querySelector('meta[name="' + name + '"]')) return;
+        const m = document.createElement('meta');
+        m.name = name;
+        m.content = content;
+        document.head.appendChild(m);
+      };
+      addLink('manifest', '/manifest.json');
+      addLink('apple-touch-icon', '/apple-touch-icon.png?v=2');
+      addLink('icon', '/favicon.png?v=2');
+      document.title = 'App controle de gastos - JonathaTI';
+      addMeta('apple-mobile-web-app-capable', 'yes');
+      addMeta('mobile-web-app-capable', 'yes');
+      addMeta('apple-mobile-web-app-title', 'Gastos JonathaTI');
+      addMeta('theme-color', '#007AFF');
+
+      let escondidoEm = 0;
+      const aoMudarVisibilidade = () => {
+        if (document.visibilityState === 'hidden') {
+          escondidoEm = Date.now();
+        } else if (escondidoEm && Date.now() - escondidoEm > 10 * 60 * 1000) {
+          // voltou depois de um tempo: recarrega para pegar a versão mais nova
+          window.location.reload();
+        }
+      };
+      document.addEventListener('visibilitychange', aoMudarVisibilidade);
+
+      if ('serviceWorker' in navigator) {
+        const tinhaControle = !!navigator.serviceWorker.controller;
+        let recarregou = false;
+        navigator.serviceWorker.addEventListener('controllerchange', () => {
+          if (!tinhaControle || recarregou) return;
+          recarregou = true;
+          window.location.reload();
+        });
+        navigator.serviceWorker
+          .register('/sw.js')
+          .then((reg) => reg.update())
+          .catch(() => {});
+      }
+      return () => document.removeEventListener('visibilitychange', aoMudarVisibilidade);
+    } catch (e) {
+      return undefined;
+    }
+  }, []);
 
   // ---------- METAS DE ECONOMIA ----------
   const mesesAte = (prazo) => {
@@ -1777,6 +2021,334 @@ export default function App() {
     setModalRapidoVisible(false);
   };
 
+  // ---------- BOLETOS ----------
+  const novoIdBoleto = () => Date.now().toString() + Math.random().toString(36).slice(2, 5);
+  const boletosPendentes = boletos
+    .filter((b) => !b.pago)
+    .sort((a, b) => (a.venc < b.venc ? -1 : a.venc > b.venc ? 1 : 0));
+  const boletosAlerta = boletosPendentes.filter((b) => diasAte(b.venc) <= DIAS_AVISO_BOLETO);
+  const boletosPagos = boletos
+    .filter((b) => b.pago)
+    .sort((a, b) => ((b.pagoEm || '') > (a.pagoEm || '') ? 1 : -1))
+    .slice(0, 15);
+  const boletosAtrasados = boletosPendentes.filter((b) => diasAte(b.venc) < 0).length;
+
+  const adicionarBoleto = () => {
+    const v = parseFloat(formatarNumeroInput(bolValor)) || 0;
+    if (!bolDesc.trim() || v <= 0) {
+      aviso('Campos obrigatórios', 'Informe a descrição e o valor do boleto.');
+      return;
+    }
+    const venc = parseDataBR(bolData);
+    if (!venc) {
+      aviso('Vencimento inválido', 'Digite a data no formato DD/MM/AAAA, por exemplo 25/12/2026.');
+      return;
+    }
+    feedback('ok');
+    setBoletos([
+      ...boletos,
+      { id: novoIdBoleto(), descricao: bolDesc.trim(), valor: v, venc, pago: false, pagoEm: '', repete: bolRepete, lancar: bolLancar, categoria: bolCat },
+    ]);
+    setBolDesc('');
+    setBolValor('');
+    setBolData('');
+    setBolRepete(false);
+  };
+
+  const pagarBoleto = (id) => {
+    const b = boletos.find((x) => x.id === id);
+    if (!b) return;
+    let lista = boletos.map((x) =>
+      x.id === id ? { ...x, pago: true, pagoEm: hojeISO(), lancado: !!(x.lancado || x.lancar), proxGerado: !!(x.proxGerado || x.repete) } : x
+    );
+    if (b.repete && !b.proxGerado) {
+      lista = [
+        ...lista,
+        { id: novoIdBoleto(), descricao: b.descricao, valor: b.valor, venc: somarMesISO(b.venc, 1), pago: false, pagoEm: '', repete: true, lancar: b.lancar, categoria: b.categoria },
+      ];
+    }
+    setBoletos(lista);
+    if (b.lancar && !b.lancado) {
+      setTransacoes([
+        {
+          id: novoIdBoleto(),
+          descricao: b.descricao,
+          valor: b.valor,
+          periodo: periodoHoje,
+          tipo: 'variavel',
+          banco: bancoSelecionado,
+          categoria: b.categoria || 'contas',
+          dia: diaHoje,
+        },
+        ...transacoes,
+      ]);
+    }
+    tocar(playerDinheiro);
+    vibrar([0, 50, 50, 50]);
+  };
+
+  const desfazerPagoBoleto = (id) => {
+    confirmar('Desfazer pagamento', 'O boleto volta para pendente. Se ele já foi lançado nos gastos, o lançamento continua lá e você pode excluí-lo se quiser.', 'Desfazer', () => {
+      setBoletos(boletos.map((x) => (x.id === id ? { ...x, pago: false, pagoEm: '' } : x)));
+    });
+  };
+
+  const removerBoleto = (id) => {
+    confirmar('Excluir boleto', 'Deseja excluir este boleto?', 'Excluir', () => {
+      feedback('del');
+      setBoletos(boletos.filter((x) => x.id !== id));
+    });
+  };
+
+  // avisos do aparelho (web): aparecem quando o app é aberto
+  const temNotifWeb = Platform.OS === 'web' && typeof window !== 'undefined' && 'Notification' in window;
+  useEffect(() => {
+    if (temNotifWeb) setPermNotif(Notification.permission);
+  }, []);
+
+  const ativarAvisosBoletos = async () => {
+    try {
+      const r = await Notification.requestPermission();
+      setPermNotif(r);
+      if (r === 'granted') aviso('Avisos ativados', 'Ao abrir o app, se houver boleto vencendo, você será avisado.');
+      else aviso('Avisos não permitidos', 'Você pode liberar depois nas configurações do navegador ou do aparelho.');
+    } catch (e) {
+      aviso('Não foi possível ativar', 'Este aparelho não permite avisos neste modo.');
+    }
+  };
+
+  useEffect(() => {
+    if (!carregado || !temNotifWeb || permNotif !== 'granted' || boletosAlerta.length === 0) return;
+    (async () => {
+      try {
+        const hoje = hojeISO();
+        if ((await AsyncStorage.getItem('@boletos_notificado')) === hoje) return;
+        await AsyncStorage.setItem('@boletos_notificado', hoje);
+        const linhas = boletosAlerta.slice(0, 4).map((b) => b.descricao + ' ' + textoPrazoBoleto(diasAte(b.venc)) + ' (' + moeda(b.valor) + ')');
+        const titulo = boletosAlerta.length === 1 ? '🧾 Boleto: ' + textoPrazoBoleto(diasAte(boletosAlerta[0].venc)) : '🧾 ' + boletosAlerta.length + ' boletos precisam de atenção';
+        const opcoes = { body: linhas.join('\n'), icon: '/icon-192.png', tag: 'boletos' };
+        if (navigator.serviceWorker && navigator.serviceWorker.ready) {
+          const reg = await navigator.serviceWorker.ready;
+          await reg.showNotification(titulo, opcoes);
+        } else {
+          new Notification(titulo, opcoes);
+        }
+      } catch (e) {
+        console.log('Erro ao notificar boletos', e);
+      }
+    })();
+  }, [carregado, boletos, permNotif]);
+
+  // ---------- NUVEM: CONTA E SINCRONIZAÇÃO ----------
+  const localTemDados = () =>
+    transacoes.length > 0 ||
+    listaRendasExtras.length > 0 ||
+    !!renda ||
+    !!nomeMeta ||
+    metasEco.length > 0 ||
+    boletos.length > 0 ||
+    Object.keys(orcamentos || {}).length > 0;
+
+  const limparSessao = async () => {
+    try {
+      await AsyncStorage.multiRemove(['@sessao', '@sync_ts', '@sync_sujo']);
+    } catch (e) {}
+    setSessao(null);
+    setConflito(null);
+    setSyncStatus('off');
+  };
+
+  const obterSessao = async () => {
+    let raw = null;
+    try {
+      raw = await AsyncStorage.getItem('@sessao');
+    } catch (e) {}
+    if (!raw) return null;
+    let s = JSON.parse(raw);
+    if (s.expires_at * 1000 - Date.now() < 60000) {
+      try {
+        const j = await nuvemAuth('token?grant_type=refresh_token', { refresh_token: s.refresh_token });
+        s = sessaoDe(j);
+        await AsyncStorage.setItem('@sessao', JSON.stringify(s));
+        setSessao(s);
+      } catch (e) {
+        if (e.offline || (e.status && e.status >= 500)) throw e;
+        await limparSessao();
+        aviso('Sessão expirada', 'Entre novamente na sua conta. Seus dados continuam neste aparelho.');
+        return null;
+      }
+    }
+    return s;
+  };
+
+  const enviarParaNuvem = async (s) => {
+    const ts = new Date().toISOString();
+    const conteudo = montarDados();
+    await nuvemEnviar(s, conteudo, ts);
+    await AsyncStorage.setItem('@sync_ts', ts);
+    await AsyncStorage.setItem('@sync_sujo', '0');
+    ultimoJsonRef.current = JSON.stringify(conteudo);
+  };
+
+  const baixarDaNuvem = async (remoto) => {
+    baselineRef.current = true;
+    aplicarDados(remoto.conteudo || {});
+    setTickSync((t) => t + 1);
+    await AsyncStorage.setItem('@sync_ts', String(remoto.atualizado_em));
+    await AsyncStorage.setItem('@sync_sujo', '0');
+  };
+
+  const sincronizar = async (sessParam) => {
+    if (!nuvemAtiva || sincRodandoRef.current || conflito) return;
+    sincRodandoRef.current = true;
+    try {
+      const s = sessParam || (await obterSessao());
+      if (!s) return;
+      setSyncStatus('sincronizando');
+      const remoto = await nuvemBuscar(s);
+      const tsLocal = await AsyncStorage.getItem('@sync_ts');
+      const sujo = (await AsyncStorage.getItem('@sync_sujo')) === '1';
+      const acao = decidirSync({ remoto, tsLocal, sujo, temLocal: localTemDados() });
+      if (acao === 'conflito') {
+        setConflito(remoto);
+        setSyncStatus('conflito');
+        setModalContaVisible(true);
+        return;
+      }
+      if (acao === 'enviar') await enviarParaNuvem(s);
+      else if (acao === 'baixar') await baixarDaNuvem(remoto);
+      setSyncStatus('ok');
+      setUltimaSync(new Date().toISOString());
+    } catch (e) {
+      setSyncStatus(e.offline ? 'offline' : 'erro');
+    } finally {
+      sincRodandoRef.current = false;
+    }
+  };
+  sincRef.current = sincronizar;
+
+  const enviarConta = async () => {
+    const email = contaEmail.trim().toLowerCase();
+    if (!email.includes('@') || contaSenha.length < 6) {
+      aviso('Dados inválidos', 'Digite um e-mail válido e uma senha com pelo menos 6 caracteres.');
+      return;
+    }
+    setContaCarregando(true);
+    try {
+      const j = await nuvemAuth(contaModo === 'criar' ? 'signup' : 'token?grant_type=password', { email, password: contaSenha });
+      if (!j || !j.access_token) {
+        aviso('Quase lá!', 'Enviamos um link de confirmação para ' + email + '. Confirme e depois entre.');
+        setContaModo('entrar');
+      } else {
+        const s = sessaoDe(j);
+        await AsyncStorage.setItem('@sessao', JSON.stringify(s));
+        setSessao(s);
+        setContaSenha('');
+        await sincronizar(s);
+      }
+    } catch (e) {
+      aviso('Não deu certo', e.message);
+    } finally {
+      setContaCarregando(false);
+    }
+  };
+
+  const sairDaConta = () => {
+    confirmar('Sair da conta', 'Seus dados continuam salvos neste aparelho e na nuvem. Deseja sair?', 'Sair', async () => {
+      await limparSessao();
+    });
+  };
+
+  const excluirDadosNuvem = () => {
+    confirmar(
+      'Excluir dados da nuvem',
+      'Isso apaga a cópia guardada na nuvem e sai da conta. Os dados deste aparelho continuam aqui. Deseja continuar?',
+      'Excluir',
+      async () => {
+        try {
+          const s = await obterSessao();
+          if (s) await nuvemExcluir(s);
+          await limparSessao();
+          aviso('Pronto', 'Os dados da nuvem foram excluídos e você saiu da conta.');
+        } catch (e) {
+          aviso('Não foi possível excluir', e.message);
+        }
+      }
+    );
+  };
+
+  const resolverConflito = async (usarNuvem) => {
+    const remoto = conflito;
+    setConflito(null);
+    setSyncStatus('sincronizando');
+    try {
+      if (usarNuvem) await baixarDaNuvem(remoto);
+      else {
+        const s = await obterSessao();
+        if (s) await enviarParaNuvem(s);
+      }
+      setSyncStatus('ok');
+      setUltimaSync(new Date().toISOString());
+    } catch (e) {
+      setSyncStatus(e.offline ? 'offline' : 'erro');
+    }
+  };
+
+  // ao abrir o app: recupera a sessão e sincroniza
+  useEffect(() => {
+    if (!carregado || !nuvemAtiva) return;
+    (async () => {
+      try {
+        const raw = await AsyncStorage.getItem('@sessao');
+        if (!raw) return;
+        const s = JSON.parse(raw);
+        setSessao(s);
+        await sincRef.current(s);
+      } catch (e) {}
+    })();
+  }, [carregado]);
+
+  // detecta alterações locais e envia 2,5 s depois (via sincronizar, que checa conflito antes)
+  useEffect(() => {
+    if (!carregado) return undefined;
+    const json = JSON.stringify(montarDados());
+    if (ultimoJsonRef.current === undefined || baselineRef.current) {
+      ultimoJsonRef.current = json;
+      baselineRef.current = false;
+      return undefined;
+    }
+    if (!nuvemAtiva || !sessao || json === ultimoJsonRef.current) return undefined;
+    AsyncStorage.setItem('@sync_sujo', '1').catch(() => {});
+    const t = setTimeout(() => {
+      if (sincRef.current) sincRef.current();
+    }, 2500);
+    return () => clearTimeout(t);
+  }, [transacoes, listaRendasExtras, renda, nomeMeta, valorMeta, mesesMeta, orcamentos, metasEco, boletos, tema, carregado, tickSync, sessao]);
+
+  // ao voltar para o app (ou a internet voltar): busca o que foi alterado em outro aparelho
+  useEffect(() => {
+    if (!nuvemAtiva || Platform.OS !== 'web' || typeof document === 'undefined') return undefined;
+    const aoVoltar = () => {
+      if (document.visibilityState === 'visible' && sincRef.current) sincRef.current();
+    };
+    document.addEventListener('visibilitychange', aoVoltar);
+    window.addEventListener('online', aoVoltar);
+    return () => {
+      document.removeEventListener('visibilitychange', aoVoltar);
+      window.removeEventListener('online', aoVoltar);
+    };
+  }, []);
+
+  const textoStatusSync = () => {
+    if (!sessao) return 'Entre para salvar na nuvem e acessar em outro celular';
+    const hora = ultimaSync ? new Date(ultimaSync).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }) : '';
+    if (syncStatus === 'sincronizando') return '🔄 Sincronizando...';
+    if (syncStatus === 'offline') return '📴 Sem internet — sincroniza quando voltar';
+    if (syncStatus === 'erro') return '⚠️ Erro ao sincronizar. Toque para ver';
+    if (syncStatus === 'conflito') return '⚠️ Escolha qual versão dos dados usar';
+    return '✅ ' + sessao.user.email + (hora ? ' · sincronizado às ' + hora : '');
+  };
+
   // ---------- CALCULADORA 13º E FÉRIAS ----------
   const abrirCalculadora = () => {
     if (!calcSalario && renda) setCalcSalario(renda);
@@ -1820,6 +2392,60 @@ export default function App() {
           <ScrollView contentContainerStyle={styles.scroll} keyboardShouldPersistTaps="handled">
             <Text style={styles.titulo}>Jonatha Planilha de Gastos</Text>
             <Text style={styles.subtituloHeader}>Gestão Financeira Inteligente</Text>
+
+            {boletosAlerta.length > 0 && (
+              <TouchableOpacity
+                style={[styles.cardCalc, { borderLeftColor: boletosAtrasados > 0 ? '#FF3B30' : '#FF9500', flexDirection: 'column', alignItems: 'stretch' }]}
+                onPress={() => setModalBoletosVisible(true)}
+              >
+                <Text style={styles.cardCalcTitulo}>{boletosAtrasados > 0 ? '🔴' : '⚠️'} Boletos precisando de atenção</Text>
+                {boletosAlerta.slice(0, 3).map((b) => {
+                  const d = diasAte(b.venc);
+                  return (
+                    <Text key={b.id} style={styles.cardCalcSub}>
+                      {(d < 0 ? '🔴 ' : '⚠️ ') + b.descricao + ' — ' + textoPrazoBoleto(d) + ' (' + moeda(b.valor) + ')'}
+                    </Text>
+                  );
+                })}
+                {boletosAlerta.length > 3 && <Text style={styles.cardCalcSub}>+ {boletosAlerta.length - 3} outros</Text>}
+                <Text style={[styles.cardCalcSub, { color: c.azul }]}>Toque para ver e marcar como pago</Text>
+              </TouchableOpacity>
+            )}
+
+            {mostrarLembreteBackup && !sessao && (
+              <View style={[styles.cardCalc, { borderLeftColor: '#FF9500', flexDirection: 'column', alignItems: 'stretch' }]}>
+                <Text style={styles.cardCalcTitulo}>💾 Hora de fazer backup</Text>
+                <Text style={styles.cardCalcSub}>
+                  {jaFezBackup
+                    ? 'Faz ' + diasSemBackup + ' dias desde o seu último backup.'
+                    : 'Você ainda não fez nenhum backup dos seus dados.'}
+                  {' '}Se trocar de celular ou apagar o atalho, você pode perder tudo.
+                  {nuvemAtiva ? ' Ou crie uma conta gratuita e seus dados ficam salvos na nuvem.' : ''}
+                </Text>
+                <View style={{ flexDirection: 'row', marginTop: 10 }}>
+                  <TouchableOpacity
+                    style={{ flex: 1, backgroundColor: '#FF9500', borderRadius: 10, paddingVertical: 10, alignItems: 'center', marginRight: 8 }}
+                    onPress={exportarBackup}
+                  >
+                    <Text style={{ color: '#fff', fontWeight: 'bold', fontSize: 13 }}>📤 Fazer backup agora</Text>
+                  </TouchableOpacity>
+                  {nuvemAtiva && (
+                    <TouchableOpacity
+                      style={{ backgroundColor: '#007AFF', borderRadius: 10, paddingVertical: 10, paddingHorizontal: 12, alignItems: 'center', marginRight: 8 }}
+                      onPress={() => setModalContaVisible(true)}
+                    >
+                      <Text style={{ color: '#fff', fontWeight: 'bold', fontSize: 13 }}>☁️ Criar conta</Text>
+                    </TouchableOpacity>
+                  )}
+                  <TouchableOpacity
+                    style={{ backgroundColor: c.input, borderRadius: 10, paddingVertical: 10, paddingHorizontal: 14, alignItems: 'center' }}
+                    onPress={adiarLembreteBackup}
+                  >
+                    <Text style={{ color: c.texto, fontSize: 13 }}>Depois</Text>
+                  </TouchableOpacity>
+                </View>
+              </View>
+            )}
 
             <View style={styles.linhaSeleitoresMes}>
               <TouchableOpacity
@@ -1997,6 +2623,29 @@ export default function App() {
                 </View>
               )}
             </View>
+
+            {nuvemAtiva && (
+              <TouchableOpacity style={[styles.cardCalc, { borderLeftColor: '#007AFF' }]} onPress={() => setModalContaVisible(true)}>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.cardCalcTitulo}>☁️ Conta e Nuvem</Text>
+                  <Text style={styles.cardCalcSub}>{textoStatusSync()}</Text>
+                </View>
+                <Text style={{ fontSize: 20, color: c.mudo }}>›</Text>
+              </TouchableOpacity>
+            )}
+
+            <TouchableOpacity style={[styles.cardCalc, { borderLeftColor: '#FF3B30' }]} onPress={() => setModalBoletosVisible(true)}>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.cardCalcTitulo}>🧾 Boletos</Text>
+                <Text style={styles.cardCalcSub}>
+                  {boletosPendentes.length === 0
+                    ? 'Cadastre vencimentos e receba avisos'
+                    : boletosPendentes.length + (boletosPendentes.length === 1 ? ' pendente' : ' pendentes') +
+                      (boletosAtrasados > 0 ? ' · ' + boletosAtrasados + (boletosAtrasados === 1 ? ' atrasado' : ' atrasados') : '')}
+                </Text>
+              </View>
+              <Text style={{ fontSize: 20, color: c.mudo }}>›</Text>
+            </TouchableOpacity>
 
             <TouchableOpacity style={[styles.cardCalc, { borderLeftColor: '#FF9500' }]} onPress={() => setModalRapidoVisible(true)}>
               <View style={{ flex: 1 }}>
@@ -2620,6 +3269,192 @@ export default function App() {
                 </TouchableOpacity>
               </ScrollView>
               <TouchableOpacity style={styles.modalBotaoFechar} onPress={() => setModalMetasVisible(false)}>
+                <Text style={styles.modalBotaoFecharTxt}>Fechar</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </Modal>
+
+        {/* MODAL CONTA E NUVEM */}
+        <Modal visible={modalContaVisible} transparent={true} animationType="fade">
+          <View style={styles.modalOverlay}>
+            <View style={styles.modalContainer}>
+              <Text style={styles.modalTitulo}>☁️ Conta e Nuvem</Text>
+              <ScrollView style={{ maxHeight: 480 }} keyboardShouldPersistTaps="handled">
+                {conflito ? (
+                  <View>
+                    <Text style={[styles.modalSubTitulo, { marginBottom: 8 }]}>Encontramos dados nos dois lugares</Text>
+                    <Text style={[styles.metaInfo, { marginBottom: 10 }]}>
+                      Na nuvem há dados salvos em{' '}
+                      {new Date(conflito.atualizado_em).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}
+                      , e este aparelho também tem dados diferentes. Escolha qual versão manter. A outra será substituída.
+                    </Text>
+                    <TouchableOpacity style={styles.botaoAdicionar} onPress={() => resolverConflito(true)}>
+                      <Text style={styles.textoBotao}>☁️ Usar os dados da nuvem</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity style={[styles.botaoAdicionar, { backgroundColor: '#FF9500', marginTop: 8 }]} onPress={() => resolverConflito(false)}>
+                      <Text style={styles.textoBotao}>📱 Usar os dados deste aparelho</Text>
+                    </TouchableOpacity>
+                    <Text style={[styles.metaInfo, { marginTop: 8 }]}>Dica: se estiver em dúvida, exporte um backup em 📤 Exportar antes de escolher.</Text>
+                  </View>
+                ) : sessao ? (
+                  <View>
+                    <Text style={[styles.metaNome, { marginBottom: 4 }]}>{sessao.user.email}</Text>
+                    <Text style={[styles.metaInfo, { marginBottom: 12 }]}>{textoStatusSync()}</Text>
+                    <TouchableOpacity style={styles.botaoAdicionar} onPress={() => sincronizar()}>
+                      <Text style={styles.textoBotao}>🔄 Sincronizar agora</Text>
+                    </TouchableOpacity>
+                    <Text style={[styles.metaInfo, { marginTop: 10 }]}>
+                      Seus dados são salvos automaticamente na nuvem. Para ver tudo em outro celular, basta entrar com este mesmo e-mail e senha.
+                    </Text>
+                    <TouchableOpacity style={[styles.btnModalAcao, { marginTop: 12 }]} onPress={sairDaConta}>
+                      <Text style={{ color: c.texto, fontWeight: '600' }}>🚪 Sair da conta</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity style={styles.btnModalAcao} onPress={excluirDadosNuvem}>
+                      <Text style={{ color: '#FF3B30', fontWeight: '600' }}>🗑️ Excluir meus dados da nuvem</Text>
+                    </TouchableOpacity>
+                  </View>
+                ) : (
+                  <View>
+                    <Text style={[styles.modalSubTitulo, { marginBottom: 8 }]}>
+                      {contaModo === 'criar' ? 'Criar conta gratuita' : 'Entrar na sua conta'}
+                    </Text>
+                    <Text style={[styles.metaInfo, { marginBottom: 10 }]}>
+                      Seus dados ficam guardados com segurança e voltam sozinhos se você trocar de celular ou apagar o atalho.
+                    </Text>
+                    <TextInput
+                      style={styles.input}
+                      placeholder="E-mail"
+                      placeholderTextColor={placeholderCor}
+                      keyboardType="email-address"
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                      value={contaEmail}
+                      onChangeText={setContaEmail}
+                    />
+                    <TextInput
+                      style={styles.input}
+                      placeholder="Senha (mínimo 6 caracteres)"
+                      placeholderTextColor={placeholderCor}
+                      secureTextEntry
+                      autoCapitalize="none"
+                      value={contaSenha}
+                      onChangeText={setContaSenha}
+                    />
+                    <TouchableOpacity style={[styles.botaoAdicionar, contaCarregando && { opacity: 0.6 }]} onPress={contaCarregando ? undefined : enviarConta}>
+                      <Text style={styles.textoBotao}>{contaCarregando ? 'Aguarde...' : contaModo === 'criar' ? 'Criar conta' : 'Entrar'}</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity style={{ padding: 12, alignItems: 'center' }} onPress={() => setContaModo(contaModo === 'criar' ? 'entrar' : 'criar')}>
+                      <Text style={{ color: c.azul, fontWeight: '600' }}>
+                        {contaModo === 'criar' ? 'Já tenho conta — entrar' : 'Não tenho conta — criar agora'}
+                      </Text>
+                    </TouchableOpacity>
+                    <Text style={styles.metaInfo}>O app continua funcionando sem conta. A conta é opcional.</Text>
+                  </View>
+                )}
+              </ScrollView>
+              <TouchableOpacity style={styles.modalBotaoFechar} onPress={() => setModalContaVisible(false)}>
+                <Text style={styles.modalBotaoFecharTxt}>{conflito ? 'Decidir depois' : 'Fechar'}</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </Modal>
+
+        {/* MODAL BOLETOS */}
+        <Modal visible={modalBoletosVisible} transparent={true} animationType="fade">
+          <View style={styles.modalOverlay}>
+            <View style={styles.modalContainer}>
+              <Text style={styles.modalTitulo}>🧾 Boletos</Text>
+              <Text style={styles.modalSubTitulo}>Vencimentos, pendentes e pagos</Text>
+              <ScrollView style={{ maxHeight: 480 }} keyboardShouldPersistTaps="handled">
+                {boletosPendentes.length === 0 && boletosPagos.length === 0 && (
+                  <Text style={[styles.metaInfo, { marginBottom: 10 }]}>Nenhum boleto cadastrado ainda. Adicione o primeiro abaixo.</Text>
+                )}
+
+                {boletosPendentes.map((b) => {
+                  const d = diasAte(b.venc);
+                  const cor = d < 0 ? '#FF3B30' : d <= DIAS_AVISO_BOLETO ? '#FF9500' : '#007AFF';
+                  return (
+                    <View key={b.id} style={[styles.metaCard, { borderLeftWidth: 5, borderLeftColor: cor }]}>
+                      <Text style={styles.metaNome}>{(d < 0 ? '🔴 ' : '⏳ ') + b.descricao}</Text>
+                      <Text style={styles.metaInfo}>{moeda(b.valor)} · vence em {dataBR(b.venc)}</Text>
+                      <Text style={[styles.metaInfo, { color: cor, fontWeight: 'bold' }]}>
+                        {d < 0 ? 'Atrasado — ' : 'Pendente — '}{textoPrazoBoleto(d)}
+                      </Text>
+                      {(b.repete || b.lancar) && (
+                        <Text style={styles.metaInfo}>{(b.repete ? '🔁 Repete todo mês  ' : '') + (b.lancar ? '➕ Lança nos gastos ao pagar' : '')}</Text>
+                      )}
+                      <View style={styles.metaBotoes}>
+                        <TouchableOpacity style={styles.metaBtn} onPress={() => pagarBoleto(b.id)}>
+                          <Text style={styles.textoBotaoCancelar}>✅ Paguei</Text>
+                        </TouchableOpacity>
+                        <TouchableOpacity style={styles.metaBtnDel} onPress={() => removerBoleto(b.id)}>
+                          <Text style={{ fontSize: 14 }}>🗑️</Text>
+                        </TouchableOpacity>
+                      </View>
+                    </View>
+                  );
+                })}
+
+                {boletosPagos.length > 0 && <Text style={[styles.calcRotuloCampo, { marginTop: 4 }]}>Pagos recentemente</Text>}
+                {boletosPagos.map((b) => (
+                  <View key={b.id} style={[styles.metaCard, { borderLeftWidth: 5, borderLeftColor: '#34C759' }]}>
+                    <Text style={styles.metaNome}>✅ {b.descricao}</Text>
+                    <Text style={styles.metaInfo}>{moeda(b.valor)} · pago em {b.pagoEm ? dataBR(b.pagoEm) : dataBR(b.venc)}</Text>
+                    <View style={styles.metaBotoes}>
+                      <TouchableOpacity style={[styles.metaBtn, { backgroundColor: c.borda }]} onPress={() => desfazerPagoBoleto(b.id)}>
+                        <Text style={styles.textoBotaoCancelar}>↩️ Desfazer</Text>
+                      </TouchableOpacity>
+                      <TouchableOpacity style={styles.metaBtnDel} onPress={() => removerBoleto(b.id)}>
+                        <Text style={{ fontSize: 14 }}>🗑️</Text>
+                      </TouchableOpacity>
+                    </View>
+                  </View>
+                ))}
+
+                <Text style={[styles.calcRotuloCampo, { marginTop: 8 }]}>Novo boleto</Text>
+                <TextInput style={styles.input} placeholder="Descrição (ex: Fatura do celular)" placeholderTextColor={placeholderCor} value={bolDesc} onChangeText={setBolDesc} />
+                <View style={styles.rowInput}>
+                  <TextInput style={[styles.input, { flex: 1, marginRight: 6 }]} placeholder="Valor (R$)" placeholderTextColor={placeholderCor} keyboardType="decimal-pad" value={bolValor} onChangeText={setBolValor} />
+                  <TextInput style={[styles.input, { flex: 1 }]} placeholder="Vence DD/MM/AAAA" placeholderTextColor={placeholderCor} keyboardType="number-pad" maxLength={10} value={bolData} onChangeText={(t) => setBolData(maskData(t))} />
+                </View>
+                <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginBottom: 10 }} keyboardShouldPersistTaps="handled">
+                  <TouchableOpacity style={[styles.chipCat, bolRepete && styles.chipCatAtivo]} onPress={() => setBolRepete(!bolRepete)}>
+                    <Text style={styles.chipCatTxt}>{bolRepete ? '✔ ' : ''}🔁 Repete todo mês</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity style={[styles.chipCat, bolLancar && styles.chipCatAtivo]} onPress={() => setBolLancar(!bolLancar)}>
+                    <Text style={styles.chipCatTxt}>{bolLancar ? '✔ ' : ''}➕ Lançar nos gastos ao pagar</Text>
+                  </TouchableOpacity>
+                </ScrollView>
+                {bolLancar && (
+                  <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginBottom: 10 }} keyboardShouldPersistTaps="handled">
+                    {CATEGORIAS.map((cat) => (
+                      <TouchableOpacity key={cat.id} style={[styles.chipCat, bolCat === cat.id && styles.chipCatAtivo]} onPress={() => setBolCat(cat.id)}>
+                        <Text style={styles.chipCatTxt}>{cat.emoji} {cat.nome.split(' (')[0]}</Text>
+                      </TouchableOpacity>
+                    ))}
+                  </ScrollView>
+                )}
+                <TouchableOpacity style={styles.botaoAdicionar} onPress={adicionarBoleto}>
+                  <Text style={styles.textoBotao}>➕ Adicionar boleto</Text>
+                </TouchableOpacity>
+
+                <Text style={[styles.calcRotuloCampo, { marginTop: 12 }]}>Avisos</Text>
+                {permNotif === 'default' && (
+                  <TouchableOpacity style={[styles.btnModalAcao]} onPress={ativarAvisosBoletos}>
+                    <Text style={{ color: c.texto, fontWeight: '600' }}>🔔 Ativar avisos neste aparelho</Text>
+                  </TouchableOpacity>
+                )}
+                {permNotif === 'granted' && <Text style={styles.metaInfo}>🔔 Avisos ativados neste aparelho.</Text>}
+                {permNotif === 'denied' && <Text style={styles.metaInfo}>🔕 Avisos bloqueados. Libere nas configurações do navegador ou do aparelho.</Text>}
+                {permNotif === 'desconhecida' && (
+                  <Text style={styles.metaInfo}>No iPhone, os avisos do aparelho exigem iOS 16.4 ou mais e o app adicionado à tela inicial.</Text>
+                )}
+                <Text style={[styles.metaInfo, { marginTop: 6 }]}>
+                  Boletos que vencem em até {DIAS_AVISO_BOLETO} dias ou atrasados aparecem em destaque no topo do app sempre que você abrir.
+                </Text>
+              </ScrollView>
+              <TouchableOpacity style={styles.modalBotaoFechar} onPress={() => setModalBoletosVisible(false)}>
                 <Text style={styles.modalBotaoFecharTxt}>Fechar</Text>
               </TouchableOpacity>
             </View>
