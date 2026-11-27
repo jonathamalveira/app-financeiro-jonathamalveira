@@ -146,6 +146,49 @@ const textoPrazoBoleto = (dias) =>
   dias === 0 ? 'vence hoje' : dias === 1 ? 'vence amanhã' : dias > 1 ? 'vence em ' + dias + ' dias' : dias === -1 ? 'venceu ontem' : 'venceu há ' + -dias + ' dias';
 const DIAS_AVISO_BOLETO = 3;
 
+// Conserta textos com acento "quebrado" (ex.: "ItaÃº" -> "Itaú"), que aparecem
+// quando um backup é copiado/salvo com a codificação errada.
+const consertarTexto = (s) => {
+  if (typeof s !== 'string' || !/[ÃÂ]/.test(s)) return s;
+  try {
+    const bytes = [];
+    for (let i = 0; i < s.length; i++) {
+      const c = s.charCodeAt(i);
+      if (c > 255) return s;
+      bytes.push(c);
+    }
+    let out = '';
+    for (let i = 0; i < bytes.length; ) {
+      const b = bytes[i];
+      if (b < 0x80) { out += String.fromCharCode(b); i++; continue; }
+      let n = 0, cp = 0;
+      if (b >= 0xc2 && b <= 0xdf) { n = 1; cp = b & 0x1f; }
+      else if (b >= 0xe0 && b <= 0xef) { n = 2; cp = b & 0x0f; }
+      else return s;
+      for (let k = 1; k <= n; k++) {
+        const nb = bytes[i + k];
+        if (nb === undefined || (nb & 0xc0) !== 0x80) return s;
+        cp = (cp << 6) | (nb & 0x3f);
+      }
+      out += String.fromCharCode(cp);
+      i += n + 1;
+    }
+    return out;
+  } catch (e) {
+    return s;
+  }
+};
+const consertarDeep = (v) => {
+  if (typeof v === 'string') return consertarTexto(v);
+  if (Array.isArray(v)) return v.map(consertarDeep);
+  if (v && typeof v === 'object') {
+    const o = {};
+    Object.keys(v).forEach((k) => { o[consertarTexto(k)] = consertarDeep(v[k]); });
+    return o;
+  }
+  return v;
+};
+
 // ======================= NUVEM (Supabase, plano grátis) =======================
 // Preencha com os dados do SEU projeto em Supabase > Project Settings > API.
 // A chave "anon / publishable" é pública por design (a proteção dos dados é feita pelas regras RLS do banco).
@@ -1314,7 +1357,8 @@ export default function App() {
     tema,
   });
 
-  const aplicarDados = (d) => {
+  const aplicarDados = (d0) => {
+    const d = consertarDeep(d0 || {});
     setTransacoes((d.transacoes || []).map(migrarTransacao));
     setListaRendasExtras((d.rendasExtras || []).map(migrarRenda));
     setRenda(d.rendaFixa || '');
@@ -1897,8 +1941,8 @@ export default function App() {
         document.head.appendChild(m);
       };
       addLink('manifest', '/manifest.json');
-      addLink('apple-touch-icon', '/apple-touch-icon.png?v=2');
-      addLink('icon', '/favicon.png?v=2');
+      addLink('apple-touch-icon', '/apple-touch-icon.png?v=3');
+      addLink('icon', '/favicon.png?v=3');
       document.title = 'App controle de gastos - JonathaTI';
       addMeta('apple-mobile-web-app-capable', 'yes');
       addMeta('mobile-web-app-capable', 'yes');
